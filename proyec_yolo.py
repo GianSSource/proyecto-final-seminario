@@ -940,7 +940,15 @@ def procesar_video(ruta_video, nombre_modelo, archivo_pt, confianza, iou, imgsz,
         seg = (cuadros_alerta * salto) / fps
         resumen += f"Cuadros sobre el umbral ({umbral}): ~{cuadros_alerta * salto} (~{seg:.1f} s) · "
     resumen += "Máximo simultáneo por clase: " + (", ".join(f"{c}: {k}" for c, k in picos.items()) or "sin detecciones")
-    return str(salida), resumen, _grafico(picos, model.names, "Máximo simultáneo por clase")
+
+    # KPIs para la pestaña de video
+    nombre_usado = Path(archivo_pt).name if nombre_modelo == PERSONALIZADO else nombre_modelo
+    nota_vid = f"Modelo: {nombre_usado} · Dispositivo: {'GPU' if USE_HALF else 'CPU'} · {n} cuadros"
+    mayor_clase = max(picos.items(), key=lambda kv: kv[1]) if picos else None
+    mayor_txt = f"{mayor_clase[0]} ({mayor_clase[1]})" if mayor_clase else "—"
+    kpis_vid = _tarjetas(n, suma_objetos, suma_objetos / base, mayor_txt, nota_vid)
+
+    return str(salida), resumen, _grafico(picos, model.names, "Máximo simultáneo por clase"), kpis_vid
 
 
 def analizar_frame_camara(frame, nombre_modelo, archivo_pt, confianza, iou, imgsz,
@@ -1107,6 +1115,7 @@ with gr.Blocks(title="Detector YOLO") as app:
                         btn_video = gr.Button("Procesar video", variant="primary", size="lg", scale=3)
                         btn_detener_video = gr.Button("Detener", variant="secondary", size="lg", scale=1)
                 with gr.Column(scale=8, min_width=420):
+                    kpis_video = gr.HTML(_tarjetas())
                     estado_video_det = gr.Textbox(label="Resumen del análisis", interactive=False, lines=2)
                     video_out = gr.Video(label="Video anotado", interactive=False)
                     grafico_video = gr.Image(show_label=False, interactive=False, type="pil")
@@ -1115,7 +1124,7 @@ with gr.Blocks(title="Detector YOLO") as app:
                 procesar_video,
                 [video_in, dd_modelo, archivo_pt, slider_conf, slider_iou, slider_imgsz, txt_clases,
                  num_umbral, slider_grosor, max_seg, ancho_v, salto_v],
-                [video_out, estado_video_det, grafico_video],
+                [video_out, estado_video_det, grafico_video, kpis_video],
                 show_progress_on=[video_out],
             )
             btn_detener_video.click(fn=None, cancels=[ev_video])
