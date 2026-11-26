@@ -522,8 +522,10 @@ def _etiqueta(draw, xy, texto, fuente, fondo, pad, radio=4):
     return caja
 
 
-def _dibujar(img_rgb, res, total, grosor, supera):
-    """Dibuja cajas y etiquetas sobre un arreglo RGB; devuelve RGB."""
+def _dibujar(img_rgb, res, total, grosor, supera, track_ids=None):
+    """Dibuja cajas y etiquetas sobre un arreglo RGB; devuelve RGB.
+    Si track_ids no es None, añade el ID de seguimiento a cada etiqueta.
+    """
     img = Image.fromarray(img_rgb)
     w, h = img.size
     lado = min(w, h)
@@ -535,11 +537,18 @@ def _dibujar(img_rgb, res, total, grosor, supera):
     d = ImageDraw.Draw(img)
 
     if res.boxes is not None:
-        for caja in res.boxes:
+        ids_track = (res.boxes.id.int().cpu().tolist()
+                     if track_ids is not None and res.boxes.id is not None else None)
+        for i, caja in enumerate(res.boxes):
             x1, y1, x2, y2 = map(int, caja.xyxy[0].tolist())
             cid = int(caja.cls)
             color = _color_de_clase(cid)
-            texto = f"{res.names.get(cid, cid)} {float(caja.conf):.2f}"
+            nombre_clase = res.names.get(cid, cid)
+            conf_txt = f"{float(caja.conf):.2f}"
+            if ids_track is not None:
+                texto = f"#{ids_track[i]} {nombre_clase} {conf_txt}"
+            else:
+                texto = f"{nombre_clase} {conf_txt}"
             d.rounded_rectangle((x1, y1, x2, y2), radius=radio, outline=color, width=linea)
             l, t, r, b = d.textbbox((0, 0), texto, font=fuente)
             alto_chip = (b - t) + pad * 2
@@ -679,12 +688,14 @@ def _guardar_pdf(df, grafico_pil, mapa, ruta, carpeta, nota):
     doc.build(historia)
 
 
-def _inferir(model, img_bgr, confianza, iou, imgsz, ids):
-    """Ejecuta YOLO sobre un cuadro BGR reutilizando la configuración de dispositivo."""
+def _inferir(model, img_bgr, confianza, iou, imgsz, ids, tracking=False):
+    """Ejecuta YOLO sobre un cuadro BGR; con tracking=True asigna IDs persistentes y estables."""
     kw = dict(conf=float(confianza), iou=float(iou), imgsz=int(imgsz),
               classes=ids, device=DEVICE, verbose=False)
     if USE_HALF:
         kw["half"] = True
+    if tracking:
+        return model.track(img_bgr, persist=True, tracker="bytetrack.yaml", **kw)[0]
     return model(img_bgr, **kw)[0]
 
 
@@ -712,7 +723,7 @@ def al_cambiar_modelo(nombre, archivo_pt):
 
 # ---------------------------------------------------------------- Imágenes
 def procesar_imagenes(archivos, nombre_modelo, archivo_pt, confianza, iou, imgsz,
-                      clases_sel, umbral_alerta, grosor, progress=gr.Progress()):
+                      clases_sel, umbral_alerta, grosor, tracking=False, progress=gr.Progress()):
     # Salidas: galería, tabla, rutas de descarga, formato, botón, visor, selector, resumen, gráfico, mapa
     vacio = ([], pd.DataFrame(columns=COLUMNAS), {},
              gr.update(choices=OPCIONES_DESCARGA, value=OPCIONES_DESCARGA[0]),
@@ -744,7 +755,7 @@ def procesar_imagenes(archivos, nombre_modelo, archivo_pt, confianza, iou, imgsz
             continue
 
         img_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
-        res = _inferir(model, img_bgr, confianza, iou, imgsz, ids)
+        res = _inferir(model, img_bgr, confianza, iou, imgsz, ids, tracking=tracking)
 
         conteo = _contar(res)
         conf_prom = 0.0
@@ -843,7 +854,8 @@ def seleccionar_galeria(evt: gr.SelectData, mapa):
 
 # ---------------------------------------------------------------- Video
 def procesar_video(ruta_video, nombre_modelo, archivo_pt, confianza, iou, imgsz, clases_sel,
-                   umbral_alerta, grosor, max_seg, ancho_max, salto_cuadros=1, progress=gr.Progress()):
+                   umbral_alerta, grosor, max_seg, ancho_max, salto_cuadros=1, tracking=False,
+                   progress=gr.Progress()):
     if not ruta_video:
         gr.Warning("Sube un video para procesar.")
         return None, "Sube un video para procesar.", None
@@ -886,6 +898,7 @@ def procesar_video(ruta_video, nombre_modelo, archivo_pt, confianza, iou, imgsz,
     picos, suma_objetos, n, analizados = Counter(), 0, 0, 0
     cuadros_alerta, pico_total = 0, 0
     ultimo_res, ultimo_tot, ultimo_supera = None, 0, False
+    ids_unicos = {}   # clase -> set de track IDs únicos vistos
     try:
         while n < limite:
             ok, frame = cap.read()
@@ -894,8 +907,15 @@ def procesar_video(ruta_video, nombre_modelo, archivo_pt, confianza, iou, imgsz,
             if (w, h) != (w0, h0):
                 frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
             if ultimo_res is None or n % salto == 0:
-                ultimo_res = _inferir(model, frame, confianza, iou, imgsz, ids)
+                ultimo_res = _inferir(model, frame, confianza, iou, imgsz, ids, tracking=tracking)
                 conteo = _contar(ultimo_res)
+                # Conteo de IDs únicos por clase (solo cuando tracking activo)
+                if tracking and ultimo_res.boxes is not None and ultimo_res.boxes.id is not None:
+                    track_ids_frame = ultimo_res.boxes.id.int().cpu().tolist()
+                    clases_frame = ultimo_res.boxes.cls.int().cpu().tolist()
+                    for tid, cid in zip(track_ids_frame, clases_frame):
+                        clase = ultimo_res.names.get(cid, str(cid))
+                        ids_unicos.setdefault(clase, set()).add(tid)
                 for c, k in conteo.items():
                     picos[c] = max(picos[c], k)
                 ultimo_tot = sum(conteo.values())
@@ -905,7 +925,8 @@ def procesar_video(ruta_video, nombre_modelo, archivo_pt, confianza, iou, imgsz,
                 if ultimo_supera:
                     cuadros_alerta += 1
                 analizados += 1
-            anotada = _dibujar(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), ultimo_res, ultimo_tot, grosor, ultimo_supera)
+            anotada = _dibujar(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), ultimo_res, ultimo_tot, grosor,
+                               ultimo_supera, track_ids=True if tracking else None)
             writer.write(cv2.cvtColor(anotada, cv2.COLOR_RGB2BGR))
             n += 1
             if n % 5 == 0:
@@ -939,20 +960,33 @@ def procesar_video(ruta_video, nombre_modelo, archivo_pt, confianza, iou, imgsz,
     if umbral > 0:
         seg = (cuadros_alerta * salto) / fps
         resumen += f"Cuadros sobre el umbral ({umbral}): ~{cuadros_alerta * salto} (~{seg:.1f} s) · "
+
+    # Objetos únicos (tracking)
+    total_unicos = sum(len(v) for v in ids_unicos.values()) if tracking else None
+    if tracking and total_unicos is not None:
+        detalle_unicos = ", ".join(f"{c}: {len(s)}" for c, s in sorted(ids_unicos.items()))
+        resumen += f"Objetos únicos (IDs): {total_unicos} [{detalle_unicos}] · "
+
     resumen += "Máximo simultáneo por clase: " + (", ".join(f"{c}: {k}" for c, k in picos.items()) or "sin detecciones")
 
     # KPIs para la pestaña de video
     nombre_usado = Path(archivo_pt).name if nombre_modelo == PERSONALIZADO else nombre_modelo
-    nota_vid = f"Modelo: {nombre_usado} · Dispositivo: {'GPU' if USE_HALF else 'CPU'} · {n} cuadros"
+    modo = "GPU" if USE_HALF else "CPU"
+    tracking_txt = " · Tracking ON" if tracking else ""
+    nota_vid = f"Modelo: {nombre_usado} · Dispositivo: {modo}{tracking_txt} · {n} cuadros"
     mayor_clase = max(picos.items(), key=lambda kv: kv[1]) if picos else None
     mayor_txt = f"{mayor_clase[0]} ({mayor_clase[1]})" if mayor_clase else "—"
-    kpis_vid = _tarjetas(n, suma_objetos, suma_objetos / base, mayor_txt, nota_vid)
+
+    # Si hay tracking, el KPI principal muestra objetos únicos; si no, suma total
+    kpi_total = total_unicos if (tracking and total_unicos is not None) else suma_objetos
+    kpi_label_prom = (total_unicos / base) if (tracking and total_unicos is not None) else (suma_objetos / base)
+    kpis_vid = _tarjetas(n, kpi_total, kpi_label_prom, mayor_txt, nota_vid)
 
     return str(salida), resumen, _grafico(picos, model.names, "Máximo simultáneo por clase"), kpis_vid
 
 
 def analizar_frame_camara(frame, nombre_modelo, archivo_pt, confianza, iou, imgsz,
-                          clases_sel, umbral_alerta, grosor):
+                          clases_sel, umbral_alerta, grosor, tracking=False):
     """Procesa un cuadro de webcam y devuelve la imagen anotada + KPIs."""
     if frame is None:
         return None, _tarjetas()
@@ -960,18 +994,26 @@ def analizar_frame_camara(frame, nombre_modelo, archivo_pt, confianza, iou, imgs
     ids = _ids_filtro(clases_sel, model.names)
     umbral = int(umbral_alerta or 0)
     img_bgr = cv2.cvtColor(np.array(frame), cv2.COLOR_RGB2BGR)
-    res = _inferir(model, img_bgr, confianza, iou, imgsz, ids)
+    res = _inferir(model, img_bgr, confianza, iou, imgsz, ids, tracking=tracking)
     conteo = _contar(res)
     total = sum(conteo.values())
     supera = umbral > 0 and total >= umbral
-    anotada = _dibujar(np.array(frame), res, total, grosor, supera)
+    anotada = _dibujar(np.array(frame), res, total, grosor, supera,
+                       track_ids=True if tracking else None)
     conf_prom = 0.0
     if res.boxes is not None and len(res.boxes) > 0:
         conf_prom = round(float(np.mean(res.boxes.conf.float().cpu().numpy())), 2)
+
+    # Identificar IDs únicos en el frame actual si hay tracking
+    ids_activos = []
+    if tracking and res.boxes is not None and res.boxes.id is not None:
+        ids_activos = sorted(set(res.boxes.id.int().cpu().tolist()))
+
     mayor = max(conteo.items(), key=lambda kv: kv[1]) if conteo else None
     mayor_txt = f"{mayor[0]} ({mayor[1]})" if mayor else "—"
     nombre_usado = nombre_modelo if nombre_modelo != PERSONALIZADO else "personalizado"
-    nota = f"Modelo: {nombre_usado} · Dispositivo: {'GPU' if USE_HALF else 'CPU'} · Conf.prom: {conf_prom}"
+    tracking_txt = f" · IDs activos: {len(ids_activos)}" if tracking else ""
+    nota = f"Modelo: {nombre_usado} · {'GPU' if USE_HALF else 'CPU'}{tracking_txt} · Conf.prom: {conf_prom}"
     kpis = _tarjetas(1, total, float(total), mayor_txt, nota)
     return Image.fromarray(anotada), kpis
 
@@ -1041,6 +1083,12 @@ with gr.Blocks(title="Detector YOLO") as app:
                 slider_iou = gr.Slider(0.1, 0.95, value=0.45, step=0.05, label="IoU (supresión NMS)")
                 slider_imgsz = gr.Slider(320, 960, value=640, step=160, label="Resolución (px)")
                 slider_grosor = gr.Slider(1, 5, value=2, step=1, label="Grosor de cajas")
+            with gr.Row():
+                chk_tracking = gr.Checkbox(
+                    value=False,
+                    label="Seguimiento de objetos (IDs únicos) — ByteTrack",
+                    info="Asigna un ID persistente a cada objeto. En video cuenta objetos únicos; en cámara muestra #ID en tiempo real.",
+                )
 
     for disparador in (dd_modelo.change, archivo_pt.change):
         disparador(al_cambiar_modelo, [dd_modelo, archivo_pt], [archivo_pt, txt_clases])
@@ -1095,7 +1143,7 @@ with gr.Blocks(title="Detector YOLO") as app:
             btn_procesar.click(
                 procesar_imagenes,
                 [entrada_archivos, dd_modelo, archivo_pt, slider_conf, slider_iou, slider_imgsz,
-                 txt_clases, num_umbral, slider_grosor],
+                 txt_clases, num_umbral, slider_grosor, chk_tracking],
                 [galeria_out, tabla, descargas_estado, dd_descarga, archivo_descarga, visor,
                  selector_img, resumen, grafico_out, mapa_estado],
                 show_progress_on=[galeria_out],
@@ -1123,7 +1171,7 @@ with gr.Blocks(title="Detector YOLO") as app:
             ev_video = btn_video.click(
                 procesar_video,
                 [video_in, dd_modelo, archivo_pt, slider_conf, slider_iou, slider_imgsz, txt_clases,
-                 num_umbral, slider_grosor, max_seg, ancho_v, salto_v],
+                 num_umbral, slider_grosor, max_seg, ancho_v, salto_v, chk_tracking],
                 [video_out, estado_video_det, grafico_video, kpis_video],
                 show_progress_on=[video_out],
             )
@@ -1148,7 +1196,7 @@ with gr.Blocks(title="Detector YOLO") as app:
             camara_in.stream(
                 analizar_frame_camara,
                 inputs=[camara_in, dd_modelo, archivo_pt, slider_conf, slider_iou,
-                        slider_imgsz, txt_clases, num_umbral, slider_grosor],
+                        slider_imgsz, txt_clases, num_umbral, slider_grosor, chk_tracking],
                 outputs=[camara_out, camara_kpis],
                 time_limit=60,
                 stream_every=0.07,
