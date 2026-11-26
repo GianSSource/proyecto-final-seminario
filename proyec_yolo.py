@@ -943,6 +943,31 @@ def procesar_video(ruta_video, nombre_modelo, archivo_pt, confianza, iou, imgsz,
     return str(salida), resumen, _grafico(picos, model.names, "Máximo simultáneo por clase")
 
 
+def analizar_frame_camara(frame, nombre_modelo, archivo_pt, confianza, iou, imgsz,
+                          clases_sel, umbral_alerta, grosor):
+    """Procesa un cuadro de webcam y devuelve la imagen anotada + KPIs."""
+    if frame is None:
+        return None, _tarjetas()
+    model = obtener_modelo(nombre_modelo, archivo_pt)
+    ids = _ids_filtro(clases_sel, model.names)
+    umbral = int(umbral_alerta or 0)
+    img_bgr = cv2.cvtColor(np.array(frame), cv2.COLOR_RGB2BGR)
+    res = _inferir(model, img_bgr, confianza, iou, imgsz, ids)
+    conteo = _contar(res)
+    total = sum(conteo.values())
+    supera = umbral > 0 and total >= umbral
+    anotada = _dibujar(np.array(frame), res, total, grosor, supera)
+    conf_prom = 0.0
+    if res.boxes is not None and len(res.boxes) > 0:
+        conf_prom = round(float(np.mean(res.boxes.conf.float().cpu().numpy())), 2)
+    mayor = max(conteo.items(), key=lambda kv: kv[1]) if conteo else None
+    mayor_txt = f"{mayor[0]} ({mayor[1]})" if mayor else "—"
+    nombre_usado = nombre_modelo if nombre_modelo != PERSONALIZADO else "personalizado"
+    nota = f"Modelo: {nombre_usado} · Dispositivo: {'GPU' if USE_HALF else 'CPU'} · Conf.prom: {conf_prom}"
+    kpis = _tarjetas(1, total, float(total), mayor_txt, nota)
+    return Image.fromarray(anotada), kpis
+
+
 def extraer_cuadros_video(ruta_video, cada_n_cuadros=15, max_frames=20, ancho_max=640):
     if not ruta_video:
         gr.Warning("Sube un video para extraer cuadros.")
@@ -1095,7 +1120,33 @@ with gr.Blocks(title="Detector YOLO") as app:
             )
             btn_detener_video.click(fn=None, cancels=[ev_video])
 
-        # ---------- Pestaña 3: extraer cuadros
+        # ---------- Pestaña 3: cámara en vivo
+        with gr.Tab("Cámara"):
+            gr.HTML('<p class="subtitulo-seccion">Detecta objetos en tiempo real desde la cámara de tu dispositivo. '
+                    'Usa los mismos ajustes del panel superior (modelo, confianza, IoU, umbral de alerta).</p>')
+            with gr.Row(equal_height=False):
+                with gr.Column(scale=5, min_width=300):
+                    camara_in = gr.Image(
+                        sources=["webcam"],
+                        streaming=True,
+                        label="Cámara en vivo",
+                        type="pil",
+                    )
+                with gr.Column(scale=7, min_width=380):
+                    camara_kpis = gr.HTML(_tarjetas())
+                    camara_out = gr.Image(show_label=False, interactive=False, type="pil")
+
+            camara_in.stream(
+                analizar_frame_camara,
+                inputs=[camara_in, dd_modelo, archivo_pt, slider_conf, slider_iou,
+                        slider_imgsz, txt_clases, num_umbral, slider_grosor],
+                outputs=[camara_out, camara_kpis],
+                time_limit=60,
+                stream_every=0.07,
+                show_progress="hidden",
+            )
+
+        # ---------- Pestaña 4: extraer cuadros
         with gr.Tab("Cuadros"):
             gr.HTML('<p class="subtitulo-seccion">Extrae fotogramas clave de un video y cárgalos automáticamente en la pestaña <strong>Imágenes</strong> para analizarlos o exportarlos.</p>')
             with gr.Row(equal_height=False):
